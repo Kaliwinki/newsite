@@ -32,10 +32,14 @@
   #loader.done { opacity: 0; pointer-events: none; }
   #loader .box { display: grid; justify-items: center; gap: 14px; }
   #loader .ring {
-    width: 34px; height: 34px; border-radius: 50%;
-    border: 2px solid rgba(255,255,255,.18); border-top-color: rgba(255,255,255,.85);
+    width: 52px; height: 52px; border-radius: 50%;
+    border: 3px solid rgba(255,255,255,.18); border-top-color: #fff;
     animation: loader-spin .9s linear infinite;
   }
+  #loader .label { font-size: 17px; color: #fff; }
+  #loader .bar { width: min(260px, 70vw); height: 6px; border-radius: 999px; background: rgba(255,255,255,.18); overflow: hidden; }
+  #loader .fill { height: 100%; width: 0%; border-radius: 999px; background: #fff; transition: width .15s ease; }
+  #loader .pct { font-size: 15px; color: rgba(255,255,255,.85); font-variant-numeric: tabular-nums; }
   @keyframes loader-spin { to { transform: rotate(360deg); } }
   #msg {
     position: fixed; inset: 0; display: none; place-items: center; z-index: 3;
@@ -47,7 +51,7 @@
 <body>
 <canvas id="gl" aria-label="Effet visuel multipasse en plein écran"></canvas>
 <div id="loader" role="status" aria-label="Chargement de l'effet">
-  <div class="box"><div class="ring"></div><div>Chargement…</div></div>
+  <div class="box"><div class="ring"></div><div class="label">Chargement de la vidéo…</div><div class="bar"><div class="fill" id="loaderFill"></div></div><div class="pct" id="loaderPct">0 %</div></div>
 </div>
 <div class="controls">
   <button id="soundBtn" type="button">Son : démarrer</button>
@@ -981,14 +985,35 @@ vec2 mainSound(int samp, float time)
   var canvas = document.getElementById("gl");
   var msg = document.getElementById("msg");
   var loader = document.getElementById("loader");
+  var loaderFill = document.getElementById("loaderFill");
+  var loaderPct = document.getElementById("loaderPct");
   var loaderHidden = false;
+  var loaderStart = performance.now();
+  var loaderReady = false;
+  function loaderProgress() {
+    if (loaderHidden) return;
+    var elapsed = performance.now() - loaderStart;
+    var pct = loaderReady ? 100 : Math.min(92, Math.floor(elapsed / 1500 * 92));
+    if (loaderFill) loaderFill.style.width = pct + "%";
+    if (loaderPct) loaderPct.textContent = pct + " %";
+    if (!loaderReady) requestAnimationFrame(loaderProgress);
+  }
+  requestAnimationFrame(loaderProgress);
   function hideLoader() {
     if (loaderHidden || !loader) return;
+    loaderReady = true;
+    if (loaderFill) loaderFill.style.width = "100%";
+    if (loaderPct) loaderPct.textContent = "100 %";
     loaderHidden = true;
-    loader.classList.add("done");
-    setTimeout(function () { if (loader.parentNode) loader.parentNode.removeChild(loader); }, 600);
+    setTimeout(function () {
+      loader.classList.add("done");
+      setTimeout(function () { if (loader.parentNode) loader.parentNode.removeChild(loader); }, 600);
+    }, 250);
   }
-  function fail(text) { hideLoader(); msg.textContent = text; msg.style.display = "grid"; }
+  function maybeHideLoader() {
+    if (performance.now() - loaderStart >= 1500) hideLoader();
+  }
+  function fail(text) { loaderStart = 0; hideLoader(); msg.textContent = text; msg.style.display = "grid"; }
   var gl = canvas.getContext("webgl2", { antialias: false, depth: false, stencil: false, alpha: false });
   if (!gl) { fail("WebGL2 n'est pas disponible sur cet appareil, l'effet ne peut pas démarrer."); initSound(); return; }
   var dbgEarly = gl.getExtension("WEBGL_debug_renderer_info");
@@ -1194,7 +1219,7 @@ vec2 mainSound(int samp, float time)
     frame++;
     if (!loaderHidden) {
       if (rawDelta > 0 && rawDelta < 0.05) stableFrames++; else stableFrames = 0;
-      if (stableFrames >= 10 || frame >= 120 || paused) hideLoader();
+      if (stableFrames >= 10 || frame >= 240 || paused) maybeHideLoader();
     }
   }
   resize();
