@@ -1,0 +1,1387 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<meta name="color-scheme" content="dark" />
+<link rel="icon" href="data:," />
+<title>Effet multipasse background</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+  #gl { position: fixed; inset: 0; width: 100%; height: 100%; display: block; }
+  .controls {
+    position: fixed; right: 14px;
+    bottom: calc(14px + max(env(safe-area-inset-bottom, 0px), var(--bottom-padding, 0px)));
+    display: flex; gap: 8px; z-index: 4;
+  }
+  .controls button {
+    min-height: 40px; padding: 8px 16px; border-radius: 999px;
+    border: 1px solid rgba(255,255,255,.35);
+    background: rgba(0,0,0,.45); color: #fff;
+    font: 500 14px/1.2 system-ui, -apple-system, "Segoe UI", sans-serif;
+    cursor: pointer; backdrop-filter: blur(6px); -webkit-backdrop-filter: blur(6px);
+  }
+  .controls button:active { background: rgba(255,255,255,.25); }
+  #msg {
+    position: fixed; inset: 0; display: none; place-items: center; z-index: 3;
+    color: #fff; background: #111; padding: 24px; text-align: center;
+    font: 400 16px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
+  }
+</style>
+</head>
+<body>
+<canvas id="gl" aria-label="Effet visuel multipasse en plein écran"></canvas>
+<div class="controls">
+  <button id="soundBtn" type="button">Son : démarrer</button>
+  <button id="pauseBtn" type="button">Pause</button>
+</div>
+<div id="msg" role="alert"></div>
+
+<!-- Code Shadertoy de l'utilisateur, tel quel (Common, Buffer A, B, C, Image, Sound) -->
+<script type="text/plain" id="src-common">
+
+// frame time (s) that, held, makes Buffers A to C draw the view smaller: 3/4, then 1/2, then 1/3 across
+const float SLOW=.018;
+
+const float DD_PI=3.141592653589793;
+const float DD_TAU=6.283185307179586;
+const float DD_HALF=5.;
+const float DD_CELL=10./512.;
+
+float ddSaturate(float x){return clamp(x,0.,1.);}
+float ddQuintic(float x){x=ddSaturate(x);return x*x*x*(x*(x*6.-15.)+10.);}
+
+uint ddHash(uint v){
+    v^=0xa3c59ac3u;v*=0x9e3779b9u;
+    v^=v>>16u;v*=0x9e3779b9u;
+    v^=v>>16u;v*=0x9e3779b9u;
+    return v;
+}
+
+float ddRandom(uint seed,uint lane){return float(ddHash(seed+lane))*(1./4294967296.);}
+
+uint ddCellHash(ivec2 p){
+    uint x=uint(p.x),y=uint(p.y);
+    return ddHash(x*0x8da6b343u^y*0xd8163841u^0xcb1ab31fu);
+}
+
+float ddLattice(ivec2 p,uint salt){return ddRandom(ddCellHash(p)^ddHash(salt),0u);}
+
+float ddNoise(vec2 p,uint salt){
+    ivec2 i=ivec2(floor(p));
+    vec2 f=fract(p);f=f*f*(3.-2.*f);
+    float a=ddLattice(i,salt),b=ddLattice(i+ivec2(1,0),salt);
+    float c=ddLattice(i+ivec2(0,1),salt),d=ddLattice(i+ivec2(1),salt);
+    return mix(mix(a,b,f.x),mix(c,d,f.x),f.y);
+}
+
+vec3 ddHsv(vec3 c){
+    vec3 p=abs(fract(c.xxx+vec3(0.,2./3.,1./3.))*6.-3.);
+    return c.z*mix(vec3(1.),clamp(p-1.,0.,1.),c.y);
+}
+
+float ddHueMix(float a,float b,float t){
+    float d=fract(b-a+.5)-.5;
+    return fract(a+d*t);
+}
+
+struct DDStyle{
+    float id;
+    float family;
+    float hue;
+    float accentHue;
+    float saturation;
+    float angle;
+    float scale;
+    float aspect;
+    float warp;
+    float persistence;
+    float lemniscate;
+    vec2 offset;
+    vec2 morphOffset;
+};
+
+float ddStyleRandom(float id,uint lane){
+    uint n=uint(max(id,0.));
+    return ddRandom(ddHash(n*0x9e3779b9u^0x6d2b79f5u),lane*0x85ebca6bu);
+}
+
+DDStyle ddMakeStyle(float id){
+    DDStyle s;
+    float r0=ddStyleRandom(id,0u),r1=ddStyleRandom(id,1u),r2=ddStyleRandom(id,2u);
+    float r3=ddStyleRandom(id,3u),r4=ddStyleRandom(id,4u),r5=ddStyleRandom(id,5u);
+    float r6=ddStyleRandom(id,6u),r7=ddStyleRandom(id,7u),r8=ddStyleRandom(id,8u);
+    s.id=id;
+    s.family=id<.5?0.:mod(id,3.);
+    s.hue=id<.5?.075:r0;
+    float split=r1<.5?mix(.045,.12,r2)*(r3<.5?-1.:1.):mix(.28,.48,r2)*(r3<.5?-1.:1.);
+    s.accentHue=id<.5?.105:fract(s.hue+split);
+    s.saturation=id<.5?.9:mix(.55,1.,r4);
+    s.angle=id<.5?.25:DD_TAU*r5;
+    s.scale=id<.5?1.:mix(.82,1.22,r6);
+    s.aspect=id<.5?1.2:mix(.78,1.28,r7);
+    s.warp=mix(.2,.38,r8);
+    s.persistence=mix(.57,.7,ddStyleRandom(id,9u));
+    s.lemniscate=id<.5?1.:0.;
+    s.offset=id<.5?vec2(.07,-.055):vec2(ddStyleRandom(id,10u)-.5,ddStyleRandom(id,11u)-.5);
+    s.morphOffset=31.*vec2(ddStyleRandom(id,12u),ddStyleRandom(id,13u));
+    return s;
+}
+
+void ddStylePhase(float time,out float id,out float transition){
+    float t=max(time,0.);
+    id=floor(t/11.);
+    transition=ddQuintic((t-id*11.-8.)/3.);
+}
+
+vec4 ddLayerGeom(DDStyle s,int layer){
+    float jitter=s.id<.5?0.:(ddStyleRandom(s.id,uint(20+layer))-.5)*.002;
+    if(layer==0){
+        float y=mix(.0358276367,.0315,step(.5,s.family)*step(s.family,1.5))+jitter;
+        return vec4(.049987793,y,.0392156877,.0196078438);
+    }
+    return vec4(.049987793,.0374450684+jitter,.0313725509,.0156862754);
+}
+
+vec3 ddLayerSpin(int layer){
+    return layer==0?vec3(.0196078438,.0078431377,1.):vec3(.0078431377,.0039215689,1.);
+}
+
+struct DDCamera{
+    vec3 eye;
+    vec3 right;
+    vec3 up;
+    vec3 forward;
+};
+
+float ddSourceTime(DDStyle s,float time){
+    float amount=ddSaturate((time-(s.id*11.-3.))/14.);
+    float start=s.family<.5?60.9708333333:(s.family<1.5?68.5708333333:76.2041666667);
+    float end=s.family<.5?68.5583333333:(s.family<1.5?76.1916666667:82.8583333333);
+    return mix(start,end,amount);
+}
+
+DDCamera ddStyleCamera(DDStyle s,float time){
+    DDCamera c;
+    float source=ddSourceTime(s,time);
+    vec3 eye,rate,right,anchorUp,anchorForward;
+    float anchor,angleRate;
+    if(s.family<.5){
+        eye=vec3(-.0844116211,2.259765625,-3.93310115);
+        rate=vec3(0.,0.,.19489053);anchor=64.;angleRate=-.0064827;
+        right=vec3(.9999419451,.0000004396,-.0107735042);
+        anchorUp=vec3(.007421071,.7248959541,.6888220906);
+        anchorForward=vec3(.0078100003,-.6888620257,.7248538733);
+    }else if(s.family<1.5){
+        eye=vec3(-1.26171875,2.259765625,1.330246925);
+        rate=vec3(0.,0.,-.23956955);anchor=73.8;angleRate=0.;
+        right=vec3(-.3833194971,.0000357628,-.9237259626);
+        anchorUp=vec3(.7119913101,.6370837688,-.2953743935);
+        anchorForward=vec3(.5885049105,-.7708292007,-.2442690134);
+    }else{
+        eye=vec3(-2.22008,1.08691,1.87843);
+        rate=vec3(-.14209,0.,-.05918);anchor=79.5;angleRate=0.;
+        right=vec3(-.1682394748,0.,-.9857461535);
+        anchorUp=vec3(.5283690578,.8442121075,-.090177915);
+        anchorForward=vec3(.8321788377,-.5360092514,-.1420298016);
+    }
+    if(s.id>.5){
+        eye.x+=(ddStyleRandom(s.id,30u)-.5)*.6;
+        eye.y*=mix(.92,1.08,ddStyleRandom(s.id,31u));
+        eye.z+=(ddStyleRandom(s.id,32u)-.5)*.6;
+        rate*=mix(.86,1.14,ddStyleRandom(s.id,33u));
+        angleRate+=mix(-.0012,.0012,ddStyleRandom(s.id,34u));
+    }
+    float delta=angleRate*(source-anchor),co=cos(delta),si=sin(delta);
+    c.eye=eye+rate*(source-anchor);
+    c.right=right;
+    c.up=anchorUp*co+anchorForward*si;
+    c.forward=-anchorUp*si+anchorForward*co;
+    return c;
+}
+
+DDCamera ddCameraAt(float time){
+    float id,t;ddStylePhase(time,id,t);
+    DDCamera a=ddStyleCamera(ddMakeStyle(id),time);
+    if(t<=0.)return a;
+    DDCamera b=ddStyleCamera(ddMakeStyle(id+1.),time),c;
+    c.eye=mix(a.eye,b.eye,t);
+    c.right=normalize(mix(a.right,b.right,t));
+    c.forward=normalize(mix(a.forward,b.forward,t));
+    c.up=normalize(cross(c.forward,c.right));
+    c.right=normalize(cross(c.up,c.forward));
+    return c;
+}
+
+struct DDPost{
+    float focusControl;
+    float apertureControl;
+    float strengthControl;
+    vec3 bloomTint;
+};
+
+DDPost ddPostForStyle(DDStyle s,float time){
+    DDPost p;
+    float source=ddSourceTime(s,time),progress;
+    if(s.family<.5)p.focusControl=.445068359375;
+    else if(s.family<1.5){progress=ddSaturate((source-68.5708333333)/(76.1708333333-68.5708333333));p.focusControl=mix(.3770463467,.4620649815,progress);}
+    else{progress=ddSaturate((source-76.2041666667)/(82.8333333333-76.2041666667));p.focusControl=mix(.3938723803,.2838296592,progress);}
+    if(s.id>.5)p.focusControl*=mix(.96,1.04,ddStyleRandom(s.id,41u));
+    p.apertureControl=s.family<.5?.7882353067:(s.family<1.5?1.:.7882353067);
+    if(s.id>.5)p.apertureControl*=mix(.94,1.06,ddStyleRandom(s.id,42u));
+    p.strengthControl=1.;
+    vec3 tint=s.id<.5?vec3(1.,.5960784554,.4235294163):ddHsv(vec3(s.accentHue,mix(.1,.3,ddStyleRandom(s.id,44u)),1.));
+    p.bloomTint=tint;
+    return p;
+}
+
+DDPost ddPostAt(float time){
+    float id,t;ddStylePhase(time,id,t);
+    DDPost a=ddPostForStyle(ddMakeStyle(id),time);
+    if(t<=0.)return a;
+    DDPost b=ddPostForStyle(ddMakeStyle(id+1.),time),p;
+    p.focusControl=mix(a.focusControl,b.focusControl,t);
+    p.apertureControl=mix(a.apertureControl,b.apertureControl,t);
+    p.strengthControl=mix(a.strengthControl,b.strengthControl,t);
+    p.bloomTint=mix(a.bloomTint,b.bloomTint,t);
+    return p;
+}
+
+float ddScaleOf(float level){return level<1.?1.:level<2.?.75:level<3.?.5:.35;}
+// Buffer A's corner alpha, negative so no depth reads as it: the level in use, the net count of slow frames, the smoothed frame time
+vec3 ddState(float alpha){
+    float x=alpha<0.?-alpha*1e5-1.:.25,level=floor(x/128.),rest=x-128.*level;
+    return vec3(level,floor(rest),max(fract(rest)-.25,0.)*.2);
+}
+// the drawn area's right and top edge in texels, even so no 2x2 pixel block straddles it
+vec2 ddViewEdge(float s,vec2 res){return ceil(s*res*.5)*2.;}
+// the scale Buffers A to C draw at, the uv of the last texel drawn, and log2 of the scale
+vec4 ddViewOf(sampler2D a,vec2 res){
+    float s=ddScaleOf(ddState(texelFetch(a,ivec2(0),0).a).x);
+    return vec4(s,s<1.?(ddViewEdge(s,res)-1.)/res:vec2(1e9),log2(s));
+}
+// a buffer drawn that way, read at a screen uv and at the lod it would have at full size
+vec4 ddViewLod(sampler2D b,vec2 uv,float lod,vec4 view){return textureLod(b,min(uv*view.x,view.yz),lod+view.w);}
+
+float ddEncodeDepth(float viewDepth){return .01/max(viewDepth,1e-6);}
+float ddDepthDistance(float encoded){return encoded>0.?1.+.01/encoded:1e6;}
+float ddSceneDistance(sampler2D scene,vec2 uv,vec4 view){return ddDepthDistance(ddViewLod(scene,uv,0.,view).a);}
+
+float ddDofWeight(sampler2D scene,vec2 uv,float centerCoc,float centerDistance,float neighbourCoc,vec4 view){
+    float weight=ddSceneDistance(scene,uv,view)<centerDistance?neighbourCoc*(.16078431904315948*255.):1.;
+    if(!(centerCoc>neighbourCoc+.062745101749897/10.))weight=1.;
+    return clamp(weight,0.,1.);
+}</script>
+<script type="text/plain" id="src-bufferA">
+
+vec3 ddQ16(vec3 x){return floor(clamp(x,0.,1.)*65535.+.5)/65535.;}
+
+const uint DD_M0[16]=uint[16](13583506u,4302259u,9375848u,3760279u,1293914u,12796088u,7621060u,4619105u,11796310u,14267733u,16736504u,3913519u,12221407u,7709230u,4784939u,7637972u);
+const uint DD_M1[64]=uint[64](894534u,3691408u,16212986u,12289726u,3917870u,3482626u,10361558u,12896808u,11163277u,11311954u,10534552u,4022337u,15249849u,3984717u,14332226u,15388633u,5467076u,8041620u,1425578u,8748189u,11736132u,6114724u,3925316u,9649554u,5913604u,13814163u,14262870u,13382240u,735953u,13127685u,8811692u,3420810u,1338139u,5388781u,1619973u,10020941u,10414472u,2942636u,6091787u,2632613u,4851227u,6131202u,13303864u,13312501u,1750933u,12438069u,6922519u,7844630u,9773712u,266405u,8337675u,13932559u,747613u,12470608u,8688788u,5080459u,13020988u,15701960u,3041234u,14720637u,10956200u,9029648u,8267144u,327074u);
+const uint DD_M2[256]=uint[256](13238908u,12819089u,2679431u,11320207u,1302547u,13007019u,14407461u,15461898u,15634816u,8026035u,4338339u,11418224u,8292762u,1608318u,14529306u,11299905u,13783475u,1487149u,1094910u,9764723u,5098967u,12899896u,107080u,3944117u,4491016u,2842420u,10928345u,10373085u,14888901u,6277901u,4101801u,13255072u,13978039u,15143947u,2566582u,8465729u,12115505u,10588789u,8268871u,13922544u,4823278u,1878543u,14386713u,14572689u,7322779u,5879803u,850671u,6120017u,14832283u,1324043u,2994778u,15164014u,15800098u,9800194u,4599098u,13831190u,14817460u,9688078u,14331876u,10398198u,9362428u,14888114u,3889152u,5834822u,9885689u,12423033u,1174646u,1441437u,8982420u,11550771u,12697550u,2448049u,14542659u,6883581u,6422230u,12384131u,9903746u,13595181u,11207565u,6395198u,13965172u,7860313u,10889733u,15977841u,529931u,16575171u,14944129u,13656860u,5675516u,12560490u,11583500u,9473077u,6626734u,7662167u,14839327u,5343024u,7590162u,8033728u,13050257u,12332392u,12866415u,13464807u,15697172u,8068479u,845697u,4782132u,12364804u,9466382u,3363300u,2727828u,9395464u,1394758u,10772564u,1129273u,14859660u,11359992u,6503512u,8831185u,6000763u,14271530u,7967314u,2632411u,2301180u,12215421u,7673675u,5552956u,8684604u,14485533u,10877370u,15471718u,6820994u,15642379u,13432377u,10652720u,10106172u,12941269u,16051525u,12528637u,5722158u,11974330u,16280350u,13591573u,15186626u,4192542u,5486653u,3995794u,3086677u,13879450u,4212491u,2394298u,9128688u,10905238u,13175085u,12646739u,11248647u,14947086u,7549910u,16243124u,1488091u,14802982u,7267909u,9667712u,9959208u,1255388u,13021473u,13050734u,6085616u,6371322u,15801500u,8359497u,10936887u,12215352u,11975705u,1062737u,8720686u,16740681u,3045851u,4570589u,12421992u,1072558u,10885749u,7798146u,15749240u,12847081u,6859354u,15705309u,12551389u,15008893u,9316938u,4039068u,2708272u,16504275u,11701989u,3974605u,6862336u,5358565u,8889880u,10377319u,6390285u,9342826u,8989395u,4284862u,13936994u,1227106u,2326787u,9311452u,34559u,7369169u,6150497u,22388u,16120188u,14764340u,16489766u,14798584u,12156622u,6362027u,16524238u,6734998u,2109640u,1516572u,8132493u,13318614u,6150137u,906231u,1937172u,7260034u,3343202u,15706879u,13232103u,11868066u,13817169u,9278774u,9040873u,11633662u,83726u,1550819u,15563212u,15148194u,12113533u,3470612u,3036977u,15540128u,6181362u,5750274u,15683096u,9217750u,8749927u,5264526u,9828054u,11147378u,11101611u,14587791u,241289u,14048590u,13390254u,5729833u);
+const uint DD_W0[16]=uint[16](25u,83u,24u,159u,253u,90u,198u,86u,247u,223u,131u,10u,16u,252u,132u,146u);
+
+vec3 ddBytes(uint v){return vec3(v&255u,(v>>8u)&255u,(v>>16u)&255u)/255.;}
+
+vec2 ddPatternUv(DDStyle s,vec2 xz){
+    vec2 uv=vec2(xz.x*.1+.5,.5-xz.y*.1),q=uv-.5;
+    if(s.lemniscate>.5){
+        q-=vec2(0.,.14);
+        return vec2(.245,.615)+vec2(q.x*q.x-q.y*q.y-.0169,2.*q.x*q.y)*vec2(1.18,3.4);
+    }
+    float root=sqrt(s.aspect),co=cos(s.angle),si=sin(s.angle);
+    q*=vec2(s.scale*root,s.scale/root);
+    q=vec2(co*q.x-si*q.y,si*q.x+co*q.y);
+    return q+.5+s.offset;
+}
+
+ivec2 ddGraphWrap(ivec2 p,int period){
+    return p&ivec2(period-1);
+}
+
+uint ddGraphSeed(DDStyle s,uint stream,uint block){
+    uint familySeed=stream==0u?8u:(stream==1u?34u:2u);
+    uint sourceBlock=stream==2u?block+9u:block;
+    if(s.id>.5) familySeed=ddHash(familySeed^uint(s.id)*0x9e3779b9u);
+    return ddHash(familySeed*0x85ebca6bu^sourceBlock*0xc2b2ae35u^stream*0x27d4eb2fu);
+}
+
+uvec3 ddHash3(uvec3 v){
+    v^=uvec3(0xa3c59ac3u);v*=uvec3(0x9e3779b9u);
+    v^=v>>uvec3(16u);v*=uvec3(0x9e3779b9u);
+    v^=v>>uvec3(16u);v*=uvec3(0x9e3779b9u);
+    return v;
+}
+
+vec3 ddRandom3(uint seed,uint lane){return vec3(ddHash3(uvec3(seed)+uvec3(lane,lane+1u,lane+2u)))*(1./4294967296.);}
+
+vec3 ddGraphTexel(ivec2 p,uint salt){
+    uint h=ddCellHash(p)^salt;
+    return ddRandom3(h,0u);
+}
+
+vec3 ddGraphNoise(vec2 p,float frequency,uint salt){
+    vec2 q=p*frequency,f=fract(q);f=f*f*(3.-2.*f);
+    ivec2 i=ivec2(floor(q));int period=int(frequency);i=ddGraphWrap(i,period);
+    ivec2 n=(i+1)&ivec2(period-1);
+    vec3 a=ddGraphTexel(i,salt),b=ddGraphTexel(ivec2(n.x,i.y),salt);
+    vec3 c=ddGraphTexel(ivec2(i.x,n.y),salt),d=ddGraphTexel(n,salt);
+    return mix(mix(a,b,f.x),mix(c,d,f.x),f.y);
+}
+
+vec3 ddOpeningTexel(ivec2 p,int octave){int period=4<<octave,index=p.y*period+p.x;return ddBytes(octave==0?DD_M0[index]:(octave==1?DD_M1[index]:DD_M2[index]));}
+
+vec3 ddOpeningNoise(vec2 p,int octave){
+    int period=4<<octave;vec2 q=p*float(period),f=fract(q);f=f*f*(3.-2.*f);ivec2 i=ddGraphWrap(ivec2(floor(q)),period);
+    ivec2 n=(i+1)&ivec2(period-1);
+    vec3 A=ddOpeningTexel(i,octave),B=ddOpeningTexel(ivec2(n.x,i.y),octave),C=ddOpeningTexel(ivec2(i.x,n.y),octave),D=ddOpeningTexel(n,octave);
+    return mix(mix(A,B,f.x),mix(C,D,f.x),f.y);
+}
+
+vec3 ddGraphFbm(vec2 p,DDStyle s,float persistence){
+    vec3 value=vec3(.5);float frequency=4.,weight=1.;
+    for(int octave=0;octave<11;octave++){
+        vec3 noise=s.id<.5&&octave<3?ddOpeningNoise(p,octave):ddGraphNoise(p,frequency,ddGraphSeed(s,0u,uint(octave)));
+        value=ddQ16(octave==0?noise:value+(noise-.5)*weight);
+        frequency*=2.;weight*=persistence;
+    }
+    return value;
+}
+
+vec3 ddGraphCubic(vec3 p0,vec3 p1,vec3 p2,vec3 p3,float amount){
+    vec3 slope=p3-p2-p0+p1;
+    return ((slope*amount+(p0-p1-slope))*amount+(p2-p0))*amount+p1;
+}
+
+vec3 ddGraphWarpRow(vec2 p,DDStyle s,int row){
+    vec2 q=p*4.;ivec2 i=ivec2(floor(q))+ivec2(0,row);float amount=fract(q.x);
+    uint salt=ddGraphSeed(s,1u,0u);
+    ivec2 a=ddGraphWrap(i,4),b=ivec2((a.x+1)&3,a.y),c=ivec2((a.x+2)&3,a.y),d=ivec2((a.x+3)&3,a.y);
+    vec3 A,B,C,D;
+    if(s.id<.5){A=ddBytes(DD_W0[a.y*4+a.x]);B=ddBytes(DD_W0[b.y*4+b.x]);C=ddBytes(DD_W0[c.y*4+c.x]);D=ddBytes(DD_W0[d.y*4+d.x]);}
+    else{A=ddGraphTexel(a,salt);B=ddGraphTexel(b,salt);C=ddGraphTexel(c,salt);D=ddGraphTexel(d,salt);}
+    return ddQ16(ddGraphCubic(A,B,C,D,amount));
+}
+
+vec3 ddGraphWarp(vec2 p,DDStyle s){
+    float amount=fract(p.y*4.);
+    return ddQ16(ddGraphCubic(ddGraphWarpRow(p,s,0),ddGraphWarpRow(p,s,1),ddGraphWarpRow(p,s,2),ddGraphWarpRow(p,s,3),amount));
+}
+
+vec3 ddGraphRgbToHsv(vec3 c){
+    float value=max(c.r,max(c.g,c.b)),low=min(c.r,min(c.g,c.b));
+    float delta=value-low;
+    float saturation=value!=0.?delta/value:0.;
+    vec3 dist=value-c;
+    float hue=(dist.z-dist.y)/delta;
+    if(c.g==value)hue=(dist.x-dist.z)/delta+2.;
+    if(c.b==value)hue=(dist.y-dist.x)/delta+4.;
+    if(delta==0.)hue=-1.;
+    return vec3(clamp(hue/6.,0.,1.),saturation,value);
+}
+
+float ddGraphBezier(float t,float a,float b,float c,float d){
+    float u=1.-t;
+    return u*u*u*a+3.*u*u*t*b+3.*u*t*t*c+t*t*t*d;
+}
+
+float ddGraphCurveSegment(float x,float x0,float x1,float x2,float x3,float y0,float y1,float y2,float y3){
+    float lo=0.,hi=1.,t=.5;
+    for(int i=0;i<4;i++){t=(lo+hi)*.5;if(ddGraphBezier(t,x0,x1,x2,x3)<x)lo=t;else hi=t;}
+    for(int i=0;i<10;i++){
+        float u=1.-t;
+        float derivative=3.*u*u*(x1-x0)+6.*u*t*(x2-x1)+3.*t*t*(x3-x2);
+        t-=(ddGraphBezier(t,x0,x1,x2,x3)-x)/derivative;
+    }
+    return ddGraphBezier(t,y0,y1,y2,y3);
+}
+
+float ddGraphBaseValue(float x,float first,float middle,float last){
+    if(x<=0.)return first;if(x>=1.)return last;
+    if(x<.5625)return ddGraphCurveSegment(x,0.,42./255.,.5625-16./255.,.5625,first,first,middle+.033416748046875,middle);
+    return ddGraphCurveSegment(x,.5625,.5625+16./255.,1.-28./255.,1.,middle,middle-.033416748046875,last-.0267486572265625,last);
+}
+
+vec3 ddGraphBaseCurve(DDStyle s,vec3 rgb){
+    vec3 hsv=ddGraphRgbToHsv(rgb);float anchor,first,middle,last;
+    if(s.family<.5){hsv.x=mix(1.125,1.0380859375,hsv.x);hsv.y*=.82421875;first=.625;middle=.0758056640625;last=.0712890625;anchor=1.08154296875;}
+    else if(s.family<1.5){hsv.x=mix(.375,.625,hsv.x);hsv.y*=.66845703125;first=.58251953125;middle=.0758056640625;last=.0625;anchor=.5;}
+    else{hsv.x=mix(.11553955078125,.83642578125,hsv.x);hsv.y=0.;first=.625;middle=.0758056640625;last=.0712890625;anchor=.475982666015625;}
+    hsv.z=ddGraphBaseValue(hsv.z,first,middle,last);
+    if(s.id>.5){hsv.x+=s.hue-anchor;hsv.y=clamp(hsv.y*s.saturation+.08*s.saturation,0.,1.);}
+    return ddQ16(ddHsv(hsv));
+}
+
+vec3 ddGraphEmitterCurve(DDStyle s,vec3 rgb,int layer){
+    vec3 hsv=ddGraphRgbToHsv(rgb);
+    float threshold=layer==0?.01953125:.04296875;
+    float peak=layer==0?2.3515625:1.2001953125;
+    if(s.family>.5&&s.family<1.5){threshold=layer==0?.01953125:.05078125;peak=layer==0?1.3681640625:1.2001953125;}
+    hsv.z=max(hsv.z-threshold,0.)*peak/(1.-threshold);
+    if(s.id>.5)hsv.x=ddHueMix(hsv.x,layer==0?s.hue:s.accentHue,layer==0?.25:.45);
+    return ddQ16(ddHsv(hsv));
+}
+
+vec3 ddStyleBase(DDStyle s,vec2 xz){
+    vec2 p=fract(ddPatternUv(s,xz));
+    float persistence=s.id<.5?164./255.:s.persistence;
+    vec2 repeat=s.family<.5?vec2(3.,1.):(s.family<1.5?vec2(6.,1.):vec2(3.,1.));
+    vec3 warp=ddQ16(ddGraphWarp(fract(p*repeat),s));
+    float angle=warp.r*6.28,amount=s.id<.5?78./255.:s.warp;
+    vec3 distorted=ddQ16(ddGraphFbm(p+vec2(cos(angle),sin(angle))*amount,s,persistence));
+    vec3 curved=ddGraphBaseCurve(s,distorted);
+    float detailPersistence=s.id<.5?102./255.:mix(.3,.52,ddStyleRandom(s.id,14u));
+    vec3 detail=ddQ16(ddGraphNoise(p,2048.,ddGraphSeed(s,2u,0u)));
+    detail=ddQ16(detail+(ddGraphNoise(p,4096.,ddGraphSeed(s,2u,1u))-.5)*detailPersistence);
+    float contrast=s.id<.5?21./255.:mix(17.,25.,ddStyleRandom(s.id,15u))/255.;
+    detail=ddQ16(mix(vec3(.5),detail,contrast*contrast*45.));
+    vec3 base=ddQ16(mix(1.-2.*(1.-curved)*(1.-detail),2.*curved*detail,lessThan(curved,vec3(.5))));
+    return base;
+}
+
+float ddLocalMorph(vec2 xz,vec2 morphOffset,float transition){
+    if(transition<=0.)return 0.;
+    float envelope=4.*transition*(1.-transition);
+    float organic=ddNoise(xz*.38+morphOffset+vec2(transition,-transition)*.35,0x45d9f3bu)-.5;
+    return ddQuintic(transition+organic*.46*envelope);
+}
+
+// Base pattern (layer<0) or emitter pigment of one point, current and next style through one copy of ddStyleBase; the trip count depends on the transition so the compiler keeps the loop rolled.
+vec3 ddSurface(vec2 xz,float time,int layer,float local){
+    float id,t;ddStylePhase(time,id,t);
+    vec3 v0=vec3(0.),v1=vec3(0.);vec2 morphOffset=vec2(0.);
+    int count=t<=0.?1:2;
+    for(int k=0;k<count;k++){
+        DDStyle s=ddMakeStyle(id+float(k));
+        vec3 value=ddStyleBase(s,xz);
+        if(layer>=0)value=ddGraphEmitterCurve(s,value,layer);
+        if(k==0)v0=value;else{v1=value;morphOffset=s.morphOffset;}
+    }
+    if(t<=0.)return v0;
+    if(layer<0)local=ddLocalMorph(xz,morphOffset,t);
+    return mix(v0,v1,local);
+}
+
+float ddEdgeFade(vec2 xz){return smoothstep(0.,.6,DD_HALF-max(abs(xz.x),abs(xz.y)));}
+
+mat3 ddRotation(float angle,vec3 axis){
+    float c=cos(angle),s=sin(angle),t=1.-c;
+    vec3 n=normalize(axis);
+    return mat3(t*n.x*n.x+c,t*n.x*n.y+s*n.z,t*n.x*n.z-s*n.y,
+                t*n.x*n.y-s*n.z,t*n.y*n.y+c,t*n.y*n.z+s*n.x,
+                t*n.x*n.z+s*n.y,t*n.y*n.z-s*n.x,t*n.z*n.z+c);
+}
+
+vec3 ddFresnel(float cosine,vec3 f0){return f0+(1.-f0)*pow(max(1.-cosine,0.),5.);}
+
+float ddGgx(float NoH,float roughness){
+    float a2=roughness*roughness,d=NoH*NoH*(a2-1.)+1.;
+    return a2/(DD_PI*d*d);
+}
+
+float ddSmith(float NoV,float NoL,float roughness){
+    float a2=roughness*roughness;
+    float gv=NoL*sqrt(NoV*NoV*(1.-a2)+a2);
+    float gl=NoV*sqrt(NoL*NoL*(1.-a2)+a2);
+    return .5/max(gv+gl,.0001);
+}
+
+const float DD_BRDF_LOW[32]=float[32](.963485579,.927107471,.900337964,.883154088,.874827313,.872618822,.874337569,.878454942,.884102723,.890457196,.897530086,.904364995,.911172523,.917560591,.92333964,.928835802,.933787648,.93809043,.942026013,.945628572,.94875777,.951823748,.954590956,.956919742,.959003824,.960959041,.962808697,.964451634,.965854815,.967271737,.968507921,.969594822);
+const float DD_BRDF_HIGH[32]=float[32](.935543537,.856176674,.797831237,.749926031,.709445238,.674226046,.643178701,.61544776,.59042716,.567594469,.546785951,.527685225,.509999931,.49359557,.478318483,.464052081,.45069164,.438145876,.426344514,.415208369,.40469411,.394740194,.385292202,.37631771,.367791981,.359659016,.351913631,.344512403,.337443024,.330670536,.324181944,.317962229);
+
+float ddBrdfRow(float NoV,bool high){
+    float x=clamp(NoV*32.-.5,0.,31.);int a=int(floor(x)),b=min(a+1,31);
+    return mix(high?DD_BRDF_HIGH[a]:DD_BRDF_LOW[a],high?DD_BRDF_HIGH[b]:DD_BRDF_LOW[b],fract(x));
+}
+
+float ddSplitEnergy(float NoV,float roughness){
+    const float low=(100./255.)*(100./255.);
+    return mix(ddBrdfRow(NoV,false),ddBrdfRow(NoV,true),clamp((roughness-low)/(1.-low),0.,1.));
+}
+
+vec3 ddLight(vec3 lightDirection,vec3 lightColour,vec3 viewDirection,vec3 normal,vec3 albedo,float roughness){
+    vec3 halfDirection=normalize(lightDirection+viewDirection);
+    float VoH=dot(halfDirection,viewDirection);
+    float NoL=clamp(dot(normal,lightDirection),0.,1.);
+    float NoV=clamp(dot(normal,viewDirection),0.,1.);
+    float NoH=dot(normal,halfDirection);
+    vec3 f=ddFresnel(VoH,albedo);
+    float energy=ddSplitEnergy(NoV,roughness);
+    vec3 multiple=f*(1.+albedo*(1.-energy)/energy);
+    return multiple*ddGgx(NoH,roughness)*ddSmith(NoV,NoL,roughness)*NoL*lightColour;
+}
+
+vec3 ddLayerTint(DDStyle s,int layer,vec3 randomTint){
+    vec3 base,spread;
+    if(s.family<.5){base=vec3(1.);spread=layer==0?vec3(0.):vec3(8.);}
+    else if(s.family<1.5){base=layer==0?vec3(3.):vec3(6.,2.353515625,.49853515625);spread=layer==0?vec3(0.):vec3(8.,5.98828125,12.);}
+    else{base=layer==0?vec3(1.):vec3(2.);spread=layer==0?vec3(0.):vec3(2.337890625,4.78515625,6.);}
+    if(s.id>.5){
+        vec3 target=ddHsv(vec3(layer==0?s.hue:s.accentHue,layer==0?mix(.28,.62,ddStyleRandom(s.id,46u)):mix(.4,.82,ddStyleRandom(s.id,47u)),1.));
+        float amount=layer==0?.1:.2,mean=(base.r+base.g+base.b)/3.,targetMean=(target.r+target.g+target.b)/3.,exposure=mix(layer==0?.97:.94,layer==0?1.03:1.06,ddStyleRandom(s.id,uint(48+layer)));
+        base=mean*mix(base/max(mean,1e-4),target/max(targetMean,1e-4),amount)*exposure;
+        amount=layer==0?.1:.28;mean=(spread.r+spread.g+spread.b)/3.;
+        if(mean>1e-4)spread=mean*mix(spread/mean,target/max(targetMean,1e-4),amount)*exposure;
+    }
+    return base+randomTint*spread;
+}
+
+struct DDHit{
+    float t;
+    float limit;
+    vec3 normal;
+    vec3 centre;
+    uint seed;
+    int layer;
+};
+
+// The four corner rays of a pixel, side by side in vec4 lanes: nearest hit, the ground behind, the particle's centre, normal, layer and seed
+struct DDCorners{
+    vec4 t,limit,x,y,z,nx,ny,nz,layer;
+    uvec4 seed;
+};
+
+// a particle's turn: its own axis, a spin rate by layer and a start angle
+mat3 ddParticleRotation(uint seed,int layer){
+    vec3 axis=ddRandom3(seed,19u);
+    vec3 spinv=ddLayerSpin(layer);
+    float spin=(ddRandom(seed,17u)*spinv.y+spinv.x)*.5;
+    if(ddRandom(seed,18u)<.5)spin=-spin;
+    float angle=(ddRandom(seed,16u)*2.-1.)*spinv.z*(4.*DD_PI);
+    angle+=spin*(84.+iTime*30.-43.5202143);
+    return ddRotation(mod(angle,DD_TAU),axis);
+}
+
+// one particle against the centre ray and, four at a time, the corner rays still walking
+void ddParticle(ivec2 cell,uint cellHash,int slot,int layer,vec3 ro,vec3 rd,vec4 dx,vec4 dy,vec4 dz,float spread,vec4 currentGeom,vec4 nextGeom,vec2 morphOffset,float transition,bool centreLive,vec4 cornersLive,inout DDHit hit,inout DDCorners corners){
+    uint seed=ddHash(cellHash^uint(slot)*0x9e3779b9u^uint(layer+1)*0x85ebca6bu);
+    if(ddRandom(seed,31u)>=.5)return;
+    vec2 centreXZ=-vec2(DD_HALF)+(vec2(cell)+vec2(ddRandom(seed,0u),ddRandom(seed,2u)))*DD_CELL;
+    float local=ddLocalMorph(centreXZ,morphOffset,transition);
+    vec4 geom=mix(currentGeom,nextGeom,local);
+    vec3 centre=vec3(centreXZ.x,(ddRandom(seed,1u)-.5)*geom.x+geom.y,centreXZ.y);
+    if(ddRandom(seed,22u)>=ddEdgeFade(centre.xz))return;
+    float size=ddRandom(seed,15u)*geom.w+geom.z,halfSize=size*.1;
+    // no ray of the pixel passes within reach of the square's corners: skip the turn and the tests
+    vec3 oc=centre-ro,miss=cross(oc,rd);
+    float reach=1.4143*halfSize+spread*length(oc);
+    if(dot(miss,miss)>reach*reach)return;
+    mat3 rotation=ddParticleRotation(seed,layer);
+    vec3 n=rotation[2],facing=normalize(dot(normalize(oc),n)>0.?-n:n);
+    float denominator=dot(n,rd);
+    if(centreLive&&abs(denominator)>=1e-9){
+        float distance=dot(n,oc)/denominator;
+        vec3 localPoint=ro+distance*rd-centre;
+        vec2 square=vec2(dot(localPoint,rotation[0]),dot(localPoint,rotation[1]))/halfSize;
+        if(distance>0.&&distance<hit.limit&&max(abs(square.x),abs(square.y))<=1.&&(hit.layer<0||distance<hit.t)){
+            hit.t=distance;hit.normal=facing;hit.centre=centre;hit.seed=seed;hit.layer=layer;
+        }
+    }
+    vec4 den=n.x*dx+n.y*dy+n.z*dz,distance=dot(n,oc)/den;
+    vec4 u=(distance*(rotation[0].x*dx+rotation[0].y*dy+rotation[0].z*dz)-dot(oc,rotation[0]))/halfSize;
+    vec4 v=(distance*(rotation[1].x*dx+rotation[1].y*dy+rotation[1].z*dz)-dot(oc,rotation[1]))/halfSize;
+    vec4 take=cornersLive*step(1e-9,abs(den))*vec4(greaterThan(distance,vec4(0.)))*vec4(lessThan(distance,corners.limit))*vec4(lessThanEqual(max(abs(u),abs(v)),vec4(1.)))*max(vec4(lessThan(corners.layer,vec4(0.))),vec4(lessThan(distance,corners.t)));
+    bvec4 hitNow=greaterThan(take,vec4(.5));
+    corners.t=mix(corners.t,distance,hitNow);
+    corners.x=mix(corners.x,vec4(centre.x),hitNow);
+    corners.y=mix(corners.y,vec4(centre.y),hitNow);
+    corners.z=mix(corners.z,vec4(centre.z),hitNow);
+    corners.nx=mix(corners.nx,vec4(facing.x),hitNow);
+    corners.ny=mix(corners.ny,vec4(facing.y),hitNow);
+    corners.nz=mix(corners.nz,vec4(facing.z),hitNow);
+    corners.layer=mix(corners.layer,vec4(layer),hitNow);
+    corners.seed+=uvec4(hitNow)*(uvec4(seed)-corners.seed);
+}
+
+// walks the cells of the centre ray once; each ray stops testing where its own walk would have stopped
+void ddTraceParticles(vec3 ro,vec3 rd,vec4 dx,vec4 dy,vec4 dz,float spread,DDStyle current,DDStyle next,float transition,inout DDHit hit,inout DDCorners corners){
+    if(abs(rd.y)<1e-8)return;
+    float tHigh=(.08-ro.y)/rd.y,tLow=(-.02-ro.y)/rd.y;
+    float enter=max(min(tHigh,tLow),0.),leave=min(max(tHigh,tLow),hit.limit);
+    vec4 cornerHigh=(.08-ro.y)/dy,cornerLow=(-.02-ro.y)/dy,cornerLeave=min(max(cornerHigh,cornerLow),corners.limit);
+    bool centreLive=leave>enter;
+    vec4 cornersLive=vec4(greaterThan(cornerLeave,max(min(cornerHigh,cornerLow),0.)));
+    if(!centreLive&&cornersLive==vec4(0.))return;
+    vec4 currentGeom0=ddLayerGeom(current,0),currentGeom1=ddLayerGeom(current,1),nextGeom0=ddLayerGeom(next,0),nextGeom1=ddLayerGeom(next,1);
+    vec2 p0=(ro.xz+rd.xz*enter+vec2(DD_HALF))/DD_CELL;
+    ivec2 cell=ivec2(floor(p0));
+    vec2 direction=sign(rd.xz);
+    vec2 safeRay=vec2(abs(rd.x)<1e-9?(rd.x<0.?-1e-9:1e-9):rd.x,
+                      abs(rd.z)<1e-9?(rd.z<0.?-1e-9:1e-9):rd.z);
+    vec2 delta=abs(vec2(DD_CELL)/safeRay);
+    vec2 nextDistance=(vec2(cell)+max(direction,vec2(0.))-p0)*DD_CELL/safeRay;
+    nextDistance=mix(nextDistance,vec2(1e30),equal(direction,vec2(0.)));
+    int stepCount=min(48,max(0,int(iResolution.x))),particleCount=min(8,max(0,int(iResolution.y)));
+    for(int stepIndex=0;stepIndex<stepCount;stepIndex++){
+        if(cell.x<0||cell.y<0||cell.x>=512||cell.y>=512)break;
+        uint cellHash=ddCellHash(cell);
+        for(int particle=0;particle<particleCount;particle++)
+            ddParticle(cell,cellHash,particle&3,particle>>2,ro,rd,dx,dy,dz,spread,particle<4?currentGeom0:currentGeom1,particle<4?nextGeom0:nextGeom1,next.morphOffset,transition,centreLive,cornersLive,hit,corners);
+        float boundary=enter+min(nextDistance.x,nextDistance.y);
+        centreLive=centreLive&&boundary<leave&&!(hit.layer>=0&&hit.t<=boundary);
+        cornersLive*=vec4(lessThan(vec4(boundary),cornerLeave))*(1.-vec4(greaterThanEqual(corners.layer,vec4(0.)))*vec4(lessThanEqual(corners.t,vec4(boundary))));
+        if(!centreLive&&cornersLive==vec4(0.))break;
+        if(nextDistance.x<nextDistance.y){nextDistance.x+=delta.x;cell.x+=int(direction.x);}
+        else{nextDistance.y+=delta.y;cell.y+=int(direction.y);}
+    }
+}
+
+vec3 ddRay(DDCamera camera,vec2 fragCoord,vec2 res){
+    vec2 ndc=fragCoord/res*2.-1.;
+    float projectionY=2.414213419,projectionX=projectionY/(res.x/res.y);
+    return normalize(camera.right*(ndc.x/projectionX)+camera.up*(ndc.y/projectionY)+camera.forward);
+}
+
+float ddGroundHit(vec3 ro,vec3 rd){
+    if(rd.y>=0.)return 1e30;
+    float distance=-ro.y/rd.y;vec3 point=ro+distance*rd;
+    return distance>0.&&abs(point.x)<=DD_HALF&&abs(point.z)<=DD_HALF?distance:1e30;
+}
+
+vec3 ddParticleLight(DDHit hit,vec3 ro,vec3 rd,DDStyle current,DDStyle next,float local,vec3 pigment){
+    vec3 randomTint=ddRandom3(hit.seed,11u);
+    vec3 tint=mix(ddLayerTint(current,hit.layer,randomTint),ddLayerTint(next,hit.layer,randomTint),local);
+    vec3 albedo=(127./255.)*pigment*tint,point=ro+hit.t*rd,viewDirection=normalize(ro-point);
+    float roughness=hit.layer==0?1.:100./255.;roughness*=roughness;
+    float gainA=current.id<.5?1.:(current.family<.5?2.:(current.family<1.5?1.:1.2));
+    float gainB=next.family<.5?2.:(next.family<1.5?1.:1.2),particleGain=mix(gainA,gainB,local);
+    vec3 lit=ddLight(normalize(vec3(.50373936,.69598544,-.51169336)),vec3(10.),viewDirection,hit.normal,albedo,roughness);
+    lit+=ddLight(normalize(vec3(.04815805,-.39421037,-.91776264)),vec3(4.5),viewDirection,hit.normal,albedo,roughness);
+    return lit*particleGain;
+}
+
+// the corner texel's next state: this frame's time moves the count; the level it had reached is the one in use this frame
+float ddNextState(vec3 state){
+    float frame=mix(state.z,min(iTimeDelta,.05),.25);
+    // a slow frame adds its length in 60ths of a second, a fast one takes one off; every 30 make the view smaller for good
+    float count=iTime<.5?0.:min(max(state.y+(frame>SLOW?floor(60.*min(iTimeDelta,.05)+.5):-1.),30.*floor(state.y/30.)),90.);
+    return -(128.*floor(state.y/30.)+count+.25+5.*frame+1.)*1e-5;
+}
+
+void mainImage(out vec4 fragColor,in vec2 fragCoord){
+    // last frame's count sets this frame's scale, which Buffers B, C and the Image read back from this frame's corner
+    vec3 state=ddState(texelFetch(iChannel0,ivec2(0),0).a);
+    float scale=ddScaleOf(floor(state.y/30.));
+    if(any(greaterThanEqual(fragCoord,ddViewEdge(scale,iResolution.xy))))discard;
+    vec2 res=iResolution.xy*scale;
+    float styleId,transition;ddStylePhase(iTime,styleId,transition);
+    DDStyle current=ddMakeStyle(styleId),next=ddMakeStyle(styleId+1.);
+    DDCamera camera=ddCameraAt(iTime);vec3 ro=camera.eye,centerRay=ddRay(camera,fragCoord,res);
+    float centerGround=ddGroundHit(ro,centerRay);vec3 colour=vec3(0.),sparkle=vec3(0.),surface=vec3(0.);
+    // the four corner rays, a quarter pixel off the centre
+    vec3 c0=ddRay(camera,fragCoord+vec2(-.25,-.25),res),c1=ddRay(camera,fragCoord+vec2(.25,-.25),res),c2=ddRay(camera,fragCoord+vec2(-.25,.25),res),c3=ddRay(camera,fragCoord+vec2(.25),res);
+    vec4 dx=vec4(c0.x,c1.x,c2.x,c3.x),dy=vec4(c0.y,c1.y,c2.y,c3.y),dz=vec4(c0.z,c1.z,c2.z,c3.z);
+    vec4 grounds=vec4(ddGroundHit(ro,c0),ddGroundHit(ro,c1),ddGroundHit(ro,c2),ddGroundHit(ro,c3));
+    DDHit centerHit=DDHit(centerGround,centerGround,vec3(0.,1.,0.),vec3(0.),0u,-1);
+    DDCorners corners=DDCorners(grounds,grounds,vec4(0.),vec4(0.),vec4(0.),vec4(0.),vec4(0.),vec4(0.),vec4(-1.),uvec4(0u));
+    // how far the corner rays lean from the centre ray, as a sine
+    float spread=max(max(length(cross(c0,centerRay)),length(cross(c1,centerRay))),max(length(cross(c2,centerRay)),length(cross(c3,centerRay))))*1.01;
+    ddTraceParticles(ro,centerRay,dx,dy,dz,spread,current,next,transition,centerHit,corners);
+    uint lastSeed=0u;int lastLayer=-2;float local=0.;
+    int sampleCount=min(5,max(0,int(iResolution.x)));
+    // Sample 0 is the centre ray: its hit sets the depth and its ground point the base colour; samples 1-4 are the corner rays whose particle hits add sparkle. Every surface lookup goes through the single ddSurface call below.
+    for(int sampleIndex=0;sampleIndex<sampleCount;sampleIndex++){
+        bool center=sampleIndex==0;
+        vec4 lane=vec4(equal(ivec4(0,1,2,3),ivec4(max(sampleIndex-1,0))));
+        vec3 rd=center?centerRay:vec3(dot(dx,lane),dot(dy,lane),dot(dz,lane));
+        uvec4 pickSeed=corners.seed*uvec4(lane);
+        DDHit hit=DDHit(dot(corners.t,lane),0.,vec3(dot(corners.nx,lane),dot(corners.ny,lane),dot(corners.nz,lane)),vec3(dot(corners.x,lane),dot(corners.y,lane),dot(corners.z,lane)),pickSeed.x+pickSeed.y+pickSeed.z+pickSeed.w,int(dot(corners.layer,lane)));
+        bool ground=center&&centerGround<1e29,particle=!center&&hit.layer>=0;
+        if(!(ground||particle))continue;
+        vec2 xz=ground?(ro+centerGround*centerRay).xz:hit.centre.xz;
+        // neighbouring corners often meet the same particle, whose pigment is looked up once
+        if(ground||hit.seed!=lastSeed||hit.layer!=lastLayer){
+            local=particle?ddLocalMorph(hit.centre.xz,next.morphOffset,transition):0.;
+            surface=ddSurface(xz,iTime,ground?-1:hit.layer,local);
+            lastSeed=hit.seed;lastLayer=ground?-2:hit.layer;
+        }
+        if(ground)colour=surface*ddEdgeFade(xz);
+        else sparkle+=ddParticleLight(hit,ro,rd,current,next,local,surface)*.25;
+    }
+    colour+=sparkle;float depth=centerHit.t;
+    if(depth<1e29){vec3 point=ro+depth*centerRay;fragColor=vec4(colour,ddEncodeDepth(dot(point-ro,camera.forward)));}else fragColor=vec4(0.);
+    // the corner texel keeps the frame-time count in place of its depth
+    if(max(fragCoord.x,fragCoord.y)<1.)fragColor.a=ddNextState(state);
+}</script>
+<script type="text/plain" id="src-bufferB">
+
+const float DD_PI_DOF=3.14152965;
+
+float ddCoc(float encodedDepth,DDPost post){
+    float focus=post.focusControl*10.,aperture=post.apertureControl/10.,distance=ddDepthDistance(encodedDepth);
+    float safeDistance=abs(distance)<1e-8?(distance<0.?-1e-8:1e-8):distance;
+    float denominator=focus-aperture;
+    denominator=abs(denominator)<1e-8?(denominator<0.?-1e-8:1e-8):denominator;
+    return clamp(((post.strengthControl/5.)*abs(distance-focus)/safeDistance*(aperture/denominator))/.024,.0001,.12)*.3;
+}
+
+float ddCocTexel(ivec2 coordinate,DDPost post,ivec2 last){
+    return ddCoc(texelFetch(iChannel0,clamp(coordinate,ivec2(0),last),0).a,post);
+}
+
+float ddFilteredCoc(vec2 uv,DDPost post,vec4 view,ivec2 last){
+    vec2 pixel=uv*view.x*vec2(textureSize(iChannel0,0))-.5,f=fract(pixel);
+    ivec2 p=ivec2(floor(pixel));
+    return mix(mix(ddCocTexel(p,post,last),ddCocTexel(p+ivec2(1,0),post,last),f.x),mix(ddCocTexel(p+ivec2(0,1),post,last),ddCocTexel(p+ivec2(1),post,last),f.x),f.y);
+}
+
+vec2 ddDisk(vec2 coordinate){
+    float x=2.*coordinate.x-1.,y=2.*coordinate.y-1.,radius=y,angle;
+    if(x*x>y*y){radius=x;angle=DD_PI_DOF*.25*y/x;}
+    else angle=DD_PI_DOF*.25*x/y+DD_PI_DOF*.5;
+    return vec2(cos(angle)/(iResolution.x/iResolution.y),sin(angle))*radius;
+}
+
+void mainImage(out vec4 fragColor,in vec2 fragCoord){
+    vec2 res=iResolution.xy;
+    vec4 view=ddViewOf(iChannel0,res);
+    vec2 edge=ddViewEdge(view.x,res);
+    if(any(greaterThanEqual(fragCoord,edge)))discard;
+    // the last texel Buffer A drew
+    ivec2 last=min(ivec2(edge),textureSize(iChannel0,0))-1;
+    vec2 uv=fragCoord/(res*view.x);
+    DDPost post=ddPostAt(iTime);
+    vec4 total=vec4(0.);
+    float centerCoc=ddFilteredCoc(uv,post,view,last),centerDistance=ddSceneDistance(iChannel0,uv,view),totalWeight=0.;
+    for(int row=0;row<8;row++)for(int column=0;column<8;column++){
+        vec2 coordinate=uv+ddDisk((vec2(float(column),float(row))+.5)/8.)*centerCoc;
+        if(any(lessThan(coordinate,vec2(0.)))||any(greaterThan(coordinate,vec2(1.))))continue;
+        float neighbourCoc=ddFilteredCoc(coordinate,post,view,last);
+        vec4 neighbour=vec4(ddViewLod(iChannel0,coordinate,.9,view).rgb,neighbourCoc);
+        float weight=ddDofWeight(iChannel0,coordinate,centerCoc,centerDistance,neighbourCoc,view);
+        total+=neighbour*weight;totalWeight+=weight;
+    }
+    fragColor=total/max(totalWeight,1e-8);
+}</script>
+<script type="text/plain" id="src-bufferC">
+
+void mainImage(out vec4 fragColor,in vec2 fragCoord){
+    vec2 res=iResolution.xy;
+    vec4 view=ddViewOf(iChannel2,res);
+    vec2 edge=ddViewEdge(view.x,res);
+    // past the drawn area the edge colour carries on, so the Image's wide bloom reads no stale texels
+    if(any(greaterThanEqual(fragCoord,edge))){
+        fragColor=ddViewLod(iChannel0,min(fragCoord,edge-.5)/(res*view.x),0.,view);
+        return;
+    }
+    vec2 uv=fragCoord/(res*view.x);
+    vec4 center=ddViewLod(iChannel0,uv,0.,view),total=vec4(0.);
+    for(int row=-1;row<=1;row++)for(int column=-1;column<=1;column++){
+        total+=ddViewLod(iChannel0,uv+vec2(float(column)/(res.x/res.y),float(row))*.085*center.a,0.,view);
+    }
+    fragColor=total/9.;
+}</script>
+<script type="text/plain" id="src-image">
+
+vec4 ddChromatic(vec2 uv,vec4 view){
+    const int sampleCount=18;
+    const float radiusControl=.0470588244497776;
+    vec2 towardCenter=vec2(.5)-uv;
+    vec4 result=ddViewLod(iChannel0,uv,0.,view);
+    float red=result.r,blue=result.b;
+    for(int index=1;index<sampleCount;index++){
+        float displacement=float(index)/200.*radiusControl;
+        red+=ddViewLod(iChannel0,uv-towardCenter*displacement,0.,view).r;
+        blue+=ddViewLod(iChannel0,uv+towardCenter*displacement,0.,view).b;
+    }
+    result.r=red/float(sampleCount);
+    result.b=blue/float(sampleCount);
+    return result;
+}
+
+vec4 ddRandom4(vec2 coordinate,float seed){
+    float value=sin(dot(coordinate+vec2(seed),vec2(12.9898,78.233)))*43758.5453;
+    return fract(value*vec4(1.,1.2154,1.3453,1.3647))*2.-1.;
+}
+
+float ddNoise3(vec3 coordinate,float seed){
+    const float cell=1./256.;
+    float corner[8];
+    vec3 grid=cell*floor(coordinate)+vec3(.5/256.);
+    vec3 local=fract(coordinate);
+    for(int x=0;x<2;x++) for(int y=0;y<2;y++) for(int z=0;z<2;z++){
+        vec4 first=ddRandom4(grid.xy+cell*vec2(float(x),float(y)),seed);
+        vec3 gradient=ddRandom4(vec2(first.w,grid.z+cell*float(z)),seed).xyz*4.-1.;
+        corner[x*4+y*2+z]=dot(gradient,local-vec3(float(x),float(y),float(z)));
+    }
+    vec4 alongX=mix(vec4(corner[0],corner[1],corner[2],corner[3]),vec4(corner[4],corner[5],corner[6],corner[7]),ddQuintic(local.x));
+    vec2 alongY=mix(alongX.xy,alongX.zw,ddQuintic(local.y));
+    return mix(alongY.x,alongY.y,ddQuintic(local.z));
+}
+
+vec2 ddRotateUv(vec2 coordinate,float angle){
+    float aspect=iResolution.x/iResolution.y;
+    coordinate.x*=aspect;
+    float c=cos(angle),s=sin(angle);
+    coordinate=vec2(c*coordinate.x-s*coordinate.y,s*coordinate.x+c*coordinate.y);
+    coordinate.x/=aspect;
+    return coordinate;
+}
+
+vec3 ddAces(vec3 color){
+    color=max(color,vec3(0.));
+    vec3 aces=vec3(dot(vec3(.59719,.35458,.04823),color),dot(vec3(.076,.90834,.01566),color),dot(vec3(.0284,.13383,.83777),color));
+    vec3 mapped=(aces*(aces+.0245786)-.000090537)/(aces*(.983729*aces+.432951)+.238081);
+    return clamp(vec3(dot(vec3(1.60475,-.53108,-.07367),mapped),dot(vec3(-.10208,1.10813,-.00605),mapped),dot(vec3(-.00327,-.07276,1.07602),mapped)),0.,1.);
+}
+
+vec3 ddGradeCurve(vec3 color){
+    vec3 value=vec3(28.2009178,-4.47737138,20.4365427);
+    value=value*color+vec3(-101.437163,13.6101229,-63.9569408);
+    value=value*color+vec3(136.645712,-16.442739,79.084147);
+    value=value*color+vec3(-88.0052381,9.97617983,-48.5028081);
+    value=value*color+vec3(29.3367147,-3.05535481,15.0955054);
+    value=value*color+vec3(-4.0966274,1.35431496,-1.50459414);
+    value=value*color+vec3(.351631336,.0282354678,.293262509);
+    return clamp(value*color+vec3(-.00198259751,.00569606752,.0057168624),0.,1.);
+}
+
+vec3 ddToSrgb(vec3 color){
+    return mix(1.055*pow(color,vec3(1./2.4))-.055,color*12.92,lessThanEqual(color,vec3(.0031308)));
+}
+
+vec3 ddGrain(vec3 color,vec2 uv,float seed){
+    const float channelMix=.501960813999176;
+    const float luminanceMix=.556862771511078;
+    const float grainScale=.290196090936661;
+    const float grainAmount=.372549027204514;
+    vec2 frequency=iResolution.xy/mix(1.5,2.5,grainScale);
+    vec2 nativeUv=vec2(uv.x,1.-uv.y);
+    vec3 noise=vec3(ddNoise3(vec3(ddRotateUv(nativeUv,seed+1.425)*frequency,0.),seed),ddNoise3(vec3(ddRotateUv(nativeUv,seed+3.892)*frequency,1.),seed),ddNoise3(vec3(ddRotateUv(nativeUv,seed+5.835)*frequency,2.),seed));
+    noise=mix(vec3(noise.r),noise,channelMix);
+    float luminance=mix(0.,dot(color,vec3(.3,.587,.114)),luminanceMix);
+    float reverse=clamp((luminance-.2)/-.2,0.,1.);
+    reverse=reverse*reverse*(3.-2.*reverse);
+    return color+noise*(1.-pow(reverse+luminance,4.))*grainAmount*.1;
+}
+
+vec3 ddBloom(vec2 uv,vec4 view){
+    float aspect=iResolution.x/iResolution.y;
+    vec2 stepUv=.2352941185/10.*vec2(1.,aspect);
+    const float kernel[7]=float[7](1.,6.,15.,20.,15.,6.,1.);
+    vec3 total=vec3(0.);
+    for(int y=-3;y<=3;y++) for(int x=-3;x<=3;x++){
+        float weight=kernel[x+3]*kernel[y+3];
+        total+=max(ddViewLod(iChannel0,uv+vec2(float(x),float(y))*stepUv,5.,view).rgb,vec3(0.))*weight;
+    }
+    return total/4096.;
+}
+
+void mainImage(out vec4 fragColor, in vec2 fragCoord){
+    vec2 uv=fragCoord/iResolution.xy;
+    DDPost post=ddPostAt(iTime);
+    vec4 view=ddViewOf(iChannel1,iResolution.xy);
+    vec3 linear=ddChromatic(uv,view).rgb+ddBloom(uv,view)*post.bloomTint;
+    vec3 color=ddGrain(ddAces(linear),uv,0.);
+    fragColor=vec4(ddToSrgb(ddGradeCurve(color)),1.);
+}</script>
+<script type="text/plain" id="src-sound">
+
+#define TAU 6.283185307
+#define SPB 0.625    // seconds per beat @ 96 BPM
+
+// split-index hash: sin() loses all precision past ~1e5, so fold the index hi/lo first
+float hs(float x)
+{
+    float hi = floor(x * 0.000244140625);
+    float lo = x - hi * 4096.0;
+    return fract(sin(lo * 12.9898 + hi * 78.233) * 43758.545);
+}
+
+// additive saw through an emulated resonant lowpass
+float voice(float f, float t, float cut, float res)
+{
+    float v = 0.0;
+    for (int h = 1; h <= 14; h++)
+    {
+        float fh = float(h) * f;
+        float x = fh / cut;
+        float g = (1.0 / float(h)) / (1.0 + x * x * x * x);
+        g *= 1.0 + res * exp(-9.0 * (x - 1.0) * (x - 1.0));
+        v += g * sin(TAU * fh * t);
+    }
+    return v;
+}
+
+// offbeat dub chord, stepping Am - F - C - G every two bars
+vec2 stab(float t, float cutmul)
+{
+    if (t < 0.0) return vec2(0.0);
+    float fr = fract(t / SPB + 0.5);
+    float e = exp(-8.0 * fr) * smoothstep(0.0, 0.003, fr);
+    float semi[4];
+    semi[0]=0.; semi[1]=-4.; semi[2]=3.; semi[3]=-2.;
+    float r = 110.0 * exp2(semi[int(mod(floor(t / 5.0), 4.0))] / 12.0);
+    float cut = 420.0 * cutmul;
+    float v = voice(r, t, cut, 1.2) + voice(r * 1.5, t, cut, 1.2) + voice(r * 2.5, t, cut, 1.0);
+    return vec2(v * e * 0.13);
+}
+
+vec2 mainSound(int samp, float time)
+{
+    float t = mod(time, 180.0);
+    float slow = 0.5 + 0.5 * sin(TAU * t / 45.0);
+    float cutmul = 0.6 + 0.85 * slow;
+
+    // right carrier is 61 + 2*cos(TAU*t/180), so the beat walks 8 -> 4 -> 8; phase must be its integral, not rate*t
+    float phL = 55.0 * t;
+    float phR = 61.0 * t + (360.0 / TAU) * sin(TAU * t / 180.0);
+    float br = 0.78 + 0.22 * sin(TAU * t / 30.0);
+    vec2 s = vec2(sin(TAU * phL), sin(TAU * phR)) * 0.42 * br;
+
+    // gated on the beat phase, so the sub pulses along the 8 -> 4 -> 8 Hz walk
+    float phB = phR - phL;
+    float cB = 0.5 + 0.5 * cos(TAU * phB);
+    float gB = 0.74 + 0.26 * cB * cB;
+    float br2 = 0.90 + 0.10 * sin(TAU * t / 30.0);
+    float sub = sin(TAU * 27.5 * t) + sin(TAU * 27.55 * t) * 0.28;
+    sub += sin(TAU * 55.0 * t) * (0.16 + 0.10 * sin(TAU * t / 45.0));
+    s += sub * 0.26 * br2 * gB;
+
+    // dotted eighth dub delay, three taps, ping-ponged
+    float d = SPB * 0.75;
+    s += stab(t, cutmul) * vec2(0.9, 0.35);
+    s += stab(mod(t - d, 180.0), cutmul) * vec2(0.30, 0.55);
+    s += stab(mod(t - d * 2.0, 180.0), cutmul) * vec2(0.33, 0.14);
+    s += stab(mod(t - d * 3.0, 180.0), cutmul) * vec2(0.10, 0.22);
+
+    // soft kick, felt more than heard: pitch drops 110 Hz -> 45 Hz
+    float kp = fract(t / SPB) * SPB;
+    float kph = 45.0 * kp + (65.0 / 28.0) * (1.0 - exp(-28.0 * kp));
+    s += sin(TAU * kph) * exp(-6.5 * kp) * 0.34;
+
+    // tape hiss floor
+    float n = mod(float(samp), 7938000.0);
+    s += (hs(floor(n / 4.0)) - 0.5) * 0.012;
+
+    return tanh(s * 0.88);
+}</script>
+
+<script>
+(function () {
+  "use strict";
+  var canvas = document.getElementById("gl");
+  var msg = document.getElementById("msg");
+  function fail(text) { msg.textContent = text; msg.style.display = "grid"; }
+  var gl = canvas.getContext("webgl2", { antialias: false, depth: false, stencil: false, alpha: false });
+  if (!gl) { fail("WebGL2 n'est pas disponible sur cet appareil, l'effet ne peut pas démarrer."); initSound(); return; }
+  var dbgEarly = gl.getExtension("WEBGL_debug_renderer_info");
+  var rendererEarly = dbgEarly ? String(gl.getParameter(dbgEarly.UNMASKED_RENDERER_WEBGL)) : "";
+  if (/swiftshader|llvmpipe|software|angle \(google|microsoft basic/i.test(rendererEarly)) {
+    var pb = document.getElementById("pauseBtn");
+    pb.addEventListener("click", function () {
+      pb.textContent = pb.textContent === "Pause" ? "Reprendre" : "Pause";
+    });
+    fail("Cet effet multipasse a besoin d'un vrai GPU en WebGL2. Ici le rendu est logiciel, alors je ne lance pas les shaders pour ne pas geler la page. Le son fonctionne quand même avec le bouton ci-dessous.");
+    initSound();
+    return;
+  }
+
+  var floatExt = gl.getExtension("EXT_color_buffer_float");
+  var halfExt = gl.getExtension("EXT_color_buffer_half_float");
+  gl.getExtension("OES_texture_float_linear");
+
+  var HEADER = "#version 300 es\n" +
+    "precision highp float;\nprecision highp int;\n" +
+    "uniform float iTime;\nuniform float iTimeDelta;\nuniform vec3 iResolution;\nuniform int iFrame;\n" +
+    "uniform sampler2D iChannel0;\nuniform sampler2D iChannel1;\nuniform sampler2D iChannel2;\nuniform sampler2D iChannel3;\n" +
+    "out vec4 _fragColor;\n";
+  var FOOTER = "\nvoid main(){ mainImage(_fragColor, gl_FragCoord.xy); }\n";
+  var VERT = "#version 300 es\nin vec2 p;\nvoid main(){ gl_Position = vec4(p, 0.0, 1.0); }\n";
+
+  function src(id) { return document.getElementById(id).textContent; }
+  var common = src("src-common");
+
+  var parallelExt = gl.getExtension("KHR_parallel_shader_compile");
+  function compile(type, text) {
+    var sh = gl.createShader(type);
+    gl.shaderSource(sh, text);
+    gl.compileShader(sh);
+    return sh;
+  }
+  function program(passId) {
+    var prog = gl.createProgram();
+    var vs = compile(gl.VERTEX_SHADER, VERT);
+    var fs = compile(gl.FRAGMENT_SHADER, HEADER + common + "\n" + src(passId) + FOOTER);
+    gl.attachShader(prog, vs);
+    gl.attachShader(prog, fs);
+    gl.bindAttribLocation(prog, 0, "p");
+    gl.linkProgram(prog);
+    return { prog: prog, vs: vs, fs: fs, u: null };
+  }
+  var passes = {
+    a: program("src-bufferA"),
+    b: program("src-bufferB"),
+    c: program("src-bufferC"),
+    img: program("src-image")
+  };
+  var programsReady = false, programsFailed = false;
+  function checkPrograms() {
+    if (programsReady || programsFailed) return programsReady;
+    var list = [passes.a, passes.b, passes.c, passes.img];
+    if (parallelExt) {
+      for (var i = 0; i < list.length; i++) {
+        if (!gl.getProgramParameter(list[i].prog, parallelExt.COMPLETION_STATUS_KHR)) return false;
+      }
+    }
+    for (var j = 0; j < list.length; j++) {
+      var pr = list[j];
+      if (!gl.getProgramParameter(pr.prog, gl.LINK_STATUS)) {
+        console.error(gl.getShaderInfoLog(pr.fs));
+        console.error(gl.getProgramInfoLog(pr.prog));
+        programsFailed = true;
+        fail("Les shaders n'ont pas pu être compilés sur cet appareil.");
+        return false;
+      }
+      pr.u = {};
+      ["iTime", "iTimeDelta", "iResolution", "iFrame", "iChannel0", "iChannel1", "iChannel2", "iChannel3"]
+        .forEach(function (n) { pr.u[n] = gl.getUniformLocation(pr.prog, n); });
+    }
+    programsReady = true;
+    start = performance.now(); last = start;
+    if (paused) pauseStart = start;
+    return true;
+  }
+
+  var vao = gl.createVertexArray();
+  gl.bindVertexArray(vao);
+  var vbo = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+  gl.enableVertexAttribArray(0);
+  gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+  gl.disable(gl.BLEND); gl.disable(gl.DEPTH_TEST);
+
+  function makeTarget(w, h, mips) {
+    var tex = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, mips ? gl.LINEAR_MIPMAP_LINEAR : gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    if (floatExt || halfExt) {
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16F, w, h, 0, gl.RGBA, gl.HALF_FLOAT, null);
+    } else {
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+    }
+    var fbo = gl.createFramebuffer();
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+    gl.clearColor(0, 0, 0, 0);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    gl.generateMipmap(gl.TEXTURE_2D);
+    return { tex: tex, fbo: fbo, mips: !!mips };
+  }
+  function freeTarget(t) { if (t) { gl.deleteTexture(t.tex); gl.deleteFramebuffer(t.fbo); } }
+
+  var W = 0, H = 0, bufA = [null, null], bufB = null, bufC = null, cur = 0;
+  var dbg = gl.getExtension("WEBGL_debug_renderer_info");
+  var renderer = dbg ? String(gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL)) : "";
+  var softwareGL = /swiftshader|llvmpipe|software|angle \(google/i.test(renderer);
+  var maxPixels = softwareGL ? 180000 : 1150000;
+  var outerScale = 1;
+  function resize() {
+    var dpr = Math.min(window.devicePixelRatio || 1, 1.5) * outerScale;
+    var w = Math.max(2, Math.round(canvas.clientWidth * dpr));
+    var h = Math.max(2, Math.round(canvas.clientHeight * dpr));
+    if (w * h > maxPixels) {
+      var k = Math.sqrt(maxPixels / (w * h));
+      w = Math.max(2, Math.round(w * k));
+      h = Math.max(2, Math.round(h * k));
+    }
+    if (w === W && h === H) return false;
+    W = w; H = h;
+    canvas.width = w; canvas.height = h;
+    bufA.forEach(freeTarget); freeTarget(bufB); freeTarget(bufC);
+    bufA = [makeTarget(w, h, true), makeTarget(w, h, true)];
+    bufB = makeTarget(w, h);
+    bufC = makeTarget(w, h, true);
+    cur = 0;
+    return true;
+  }
+
+  function runPass(pass, target, channels, time, delta, frame) {
+    gl.bindFramebuffer(gl.FRAMEBUFFER, target ? target.fbo : null);
+    gl.viewport(0, 0, W, H);
+    gl.useProgram(pass.prog);
+    gl.uniform1f(pass.u.iTime, time);
+    gl.uniform1f(pass.u.iTimeDelta, delta);
+    gl.uniform3f(pass.u.iResolution, W, H, 1);
+    gl.uniform1i(pass.u.iFrame, frame);
+    for (var i = 0; i < 4; i++) {
+      gl.activeTexture(gl.TEXTURE0 + i);
+      gl.bindTexture(gl.TEXTURE_2D, channels[i] ? channels[i].tex : bufA[cur].tex);
+      gl.uniform1i(pass.u["iChannel" + i], i);
+    }
+    gl.bindVertexArray(vao);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    if (target && target.mips) {
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, target.tex);
+      gl.generateMipmap(gl.TEXTURE_2D);
+    }
+  }
+
+  var paused = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  var pauseBtn = document.getElementById("pauseBtn");
+  function syncPauseLabel() { pauseBtn.textContent = paused ? "Reprendre" : "Pause"; }
+  pauseBtn.addEventListener("click", function () { paused = !paused; syncPauseLabel(); });
+  syncPauseLabel();
+
+  var slowFrames = 0;
+  var start = performance.now(), last = start, pauseAccum = 0, pauseStart = paused ? start : 0, frame = 0, needDraw = true;
+  function tick(now) {
+    requestAnimationFrame(tick);
+    var resized = resize();
+    if (!checkPrograms()) {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      gl.viewport(0, 0, W, H);
+      gl.clearColor(0, 0, 0, 1);
+      gl.clear(gl.COLOR_BUFFER_BIT);
+      last = now;
+      return;
+    }
+    if (paused) {
+      if (!pauseStart) pauseStart = now;
+      if (!resized && !needDraw) { last = now; return; }
+    } else if (pauseStart) {
+      pauseAccum += now - pauseStart;
+      pauseStart = 0;
+      last = now;
+    }
+    needDraw = false;
+    var time = (now - start - pauseAccum - (pauseStart ? now - pauseStart : 0)) / 1000;
+    var rawDelta = (now - last) / 1000;
+    var delta = paused ? 0 : Math.min(rawDelta, 0.1);
+    if (!paused && frame > 5 && rawDelta > 0.05 && outerScale > 0.25) {
+      slowFrames++;
+      if (slowFrames >= 8) { slowFrames = 0; outerScale = Math.max(0.25, outerScale * 0.65); W = 0; }
+    } else { slowFrames = 0; }
+    last = now;
+    var prev = bufA[cur], next = bufA[1 - cur];
+    runPass(passes.a, next, [prev, null, null, null], time, delta, frame);
+    cur = 1 - cur;
+    runPass(passes.b, bufB, [next, null, null, null], time, delta, frame);
+    runPass(passes.c, bufC, [bufB, null, next, null], time, delta, frame);
+    runPass(passes.img, null, [bufC, next, null, null], time, delta, frame);
+    frame++;
+  }
+  resize();
+  requestAnimationFrame(tick);
+
+  initSound();
+
+  /* ---- Passe Sound : mainSound porté en JS, joué par un AudioWorklet ---- */
+  function initSound() {
+  var soundBtn = document.getElementById("soundBtn");
+  var audio = null, soundOn = false, soundBusy = false;
+  var WORKLET = [
+    "const TAU = 6.283185307, SPB = 0.625;",
+    "const fract = x => x - Math.floor(x);",
+    "const mod = (x, y) => x - y * Math.floor(x / y);",
+    "const smoothstep = (a, b, x) => { const t = Math.min(1, Math.max(0, (x - a) / (b - a))); return t * t * (3 - 2 * t); };",
+    "function hs(x) {",
+    "  const hi = Math.floor(x * 0.000244140625);",
+    "  const lo = x - hi * 4096.0;",
+    "  return fract(Math.sin(lo * 12.9898 + hi * 78.233) * 43758.545);",
+    "}",
+    "function voice(f, t, cut, res) {",
+    "  let v = 0.0;",
+    "  for (let h = 1; h <= 14; h++) {",
+    "    const fh = h * f;",
+    "    const x = fh / cut;",
+    "    let g = (1.0 / h) / (1.0 + x * x * x * x);",
+    "    g *= 1.0 + res * Math.exp(-9.0 * (x - 1.0) * (x - 1.0));",
+    "    v += g * Math.sin(TAU * fh * t);",
+    "  }",
+    "  return v;",
+    "}",
+    "const SEMI = [0., -4., 3., -2.];",
+    "function stab(t, cutmul, out) {",
+    "  if (t < 0.0) { out[0] = 0; out[1] = 0; return; }",
+    "  const fr = fract(t / SPB + 0.5);",
+    "  const e = Math.exp(-8.0 * fr) * smoothstep(0.0, 0.003, fr);",
+    "  const r = 110.0 * Math.pow(2, SEMI[Math.floor(mod(Math.floor(t / 5.0), 4.0))] / 12.0);",
+    "  const cut = 420.0 * cutmul;",
+    "  const v = voice(r, t, cut, 1.2) + voice(r * 1.5, t, cut, 1.2) + voice(r * 2.5, t, cut, 1.0);",
+    "  out[0] = v * e * 0.13; out[1] = out[0];",
+    "}",
+    "const tmp = [0, 0];",
+    "function mainSound(samp, time, out) {",
+    "  const t = mod(time, 180.0);",
+    "  const slow = 0.5 + 0.5 * Math.sin(TAU * t / 45.0);",
+    "  const cutmul = 0.6 + 0.85 * slow;",
+    "  const phL = 55.0 * t;",
+    "  const phR = 61.0 * t + (360.0 / TAU) * Math.sin(TAU * t / 180.0);",
+    "  const br = 0.78 + 0.22 * Math.sin(TAU * t / 30.0);",
+    "  let sl = Math.sin(TAU * phL) * 0.42 * br;",
+    "  let sr = Math.sin(TAU * phR) * 0.42 * br;",
+    "  const phB = phR - phL;",
+    "  const cB = 0.5 + 0.5 * Math.cos(TAU * phB);",
+    "  const gB = 0.74 + 0.26 * cB * cB;",
+    "  const br2 = 0.90 + 0.10 * Math.sin(TAU * t / 30.0);",
+    "  let sub = Math.sin(TAU * 27.5 * t) + Math.sin(TAU * 27.55 * t) * 0.28;",
+    "  sub += Math.sin(TAU * 55.0 * t) * (0.16 + 0.10 * Math.sin(TAU * t / 45.0));",
+    "  const subA = sub * 0.26 * br2 * gB;",
+    "  sl += subA; sr += subA;",
+    "  const d = SPB * 0.75;",
+    "  stab(t, cutmul, tmp); sl += tmp[0] * 0.9; sr += tmp[1] * 0.35;",
+    "  stab(mod(t - d, 180.0), cutmul, tmp); sl += tmp[0] * 0.30; sr += tmp[1] * 0.55;",
+    "  stab(mod(t - d * 2.0, 180.0), cutmul, tmp); sl += tmp[0] * 0.33; sr += tmp[1] * 0.14;",
+    "  stab(mod(t - d * 3.0, 180.0), cutmul, tmp); sl += tmp[0] * 0.10; sr += tmp[1] * 0.22;",
+    "  const kp = fract(t / SPB) * SPB;",
+    "  const kph = 45.0 * kp + (65.0 / 28.0) * (1.0 - Math.exp(-28.0 * kp));",
+    "  const kick = Math.sin(TAU * kph) * Math.exp(-6.5 * kp) * 0.34;",
+    "  sl += kick; sr += kick;",
+    "  const n = mod(samp, 7938000.0);",
+    "  const hiss = (hs(Math.floor(n / 4.0)) - 0.5) * 0.012;",
+    "  sl += hiss; sr += hiss;",
+    "  out[0] = Math.tanh(sl * 0.88);",
+    "  out[1] = Math.tanh(sr * 0.88);",
+    "}",
+    "class MainSound extends AudioWorkletProcessor {",
+    "  constructor() { super(); this.samp = 0; this.out = [0, 0]; }",
+    "  process(inputs, outputs) {",
+    "    const L = outputs[0][0], R = outputs[0][1] || outputs[0][0];",
+    "    for (let i = 0; i < L.length; i++) {",
+    "      mainSound(this.samp, this.samp / sampleRate, this.out);",
+    "      L[i] = this.out[0]; R[i] = this.out[1];",
+    "      this.samp++;",
+    "    }",
+    "    return true;",
+    "  }",
+    "}",
+    "registerProcessor('main-sound', MainSound);"
+  ].join("\n");
+
+  var MS_TAU = 6.283185307, MS_SPB = 0.625;
+  function msFract(x) { return x - Math.floor(x); }
+  function msMod(x, y) { return x - y * Math.floor(x / y); }
+  function msSmooth(a, b, x) { var t = Math.min(1, Math.max(0, (x - a) / (b - a))); return t * t * (3 - 2 * t); }
+  function msHs(x) {
+    var hi = Math.floor(x * 0.000244140625);
+    var lo = x - hi * 4096.0;
+    return msFract(Math.sin(lo * 12.9898 + hi * 78.233) * 43758.545);
+  }
+  function msVoice(f, t, cut, res) {
+    var v = 0.0;
+    for (var h = 1; h <= 14; h++) {
+      var fh = h * f;
+      var x = fh / cut;
+      var g = (1.0 / h) / (1.0 + x * x * x * x);
+      g *= 1.0 + res * Math.exp(-9.0 * (x - 1.0) * (x - 1.0));
+      v += g * Math.sin(MS_TAU * fh * t);
+    }
+    return v;
+  }
+  var MS_SEMI = [0., -4., 3., -2.];
+  function msStab(t, cutmul) {
+    if (t < 0.0) return 0;
+    var fr = msFract(t / MS_SPB + 0.5);
+    var e = Math.exp(-8.0 * fr) * msSmooth(0.0, 0.003, fr);
+    var r = 110.0 * Math.pow(2, MS_SEMI[Math.floor(msMod(Math.floor(t / 5.0), 4.0))] / 12.0);
+    var cut = 420.0 * cutmul;
+    var v = msVoice(r, t, cut, 1.2) + msVoice(r * 1.5, t, cut, 1.2) + msVoice(r * 2.5, t, cut, 1.0);
+    return v * e * 0.13;
+  }
+  function msMainSound(samp, time, out) {
+    var t = msMod(time, 180.0);
+    var slow = 0.5 + 0.5 * Math.sin(MS_TAU * t / 45.0);
+    var cutmul = 0.6 + 0.85 * slow;
+    var phL = 55.0 * t;
+    var phR = 61.0 * t + (360.0 / MS_TAU) * Math.sin(MS_TAU * t / 180.0);
+    var br = 0.78 + 0.22 * Math.sin(MS_TAU * t / 30.0);
+    var sl = Math.sin(MS_TAU * phL) * 0.42 * br;
+    var sr = Math.sin(MS_TAU * phR) * 0.42 * br;
+    var phB = phR - phL;
+    var cB = 0.5 + 0.5 * Math.cos(MS_TAU * phB);
+    var gB = 0.74 + 0.26 * cB * cB;
+    var br2 = 0.90 + 0.10 * Math.sin(MS_TAU * t / 30.0);
+    var sub = Math.sin(MS_TAU * 27.5 * t) + Math.sin(MS_TAU * 27.55 * t) * 0.28;
+    sub += Math.sin(MS_TAU * 55.0 * t) * (0.16 + 0.10 * Math.sin(MS_TAU * t / 45.0));
+    var subA = sub * 0.26 * br2 * gB;
+    sl += subA; sr += subA;
+    var d = MS_SPB * 0.75;
+    var s0 = msStab(t, cutmul), s1 = msStab(msMod(t - d, 180.0), cutmul);
+    var s2 = msStab(msMod(t - d * 2.0, 180.0), cutmul), s3 = msStab(msMod(t - d * 3.0, 180.0), cutmul);
+    sl += s0 * 0.9 + s1 * 0.30 + s2 * 0.33 + s3 * 0.10;
+    sr += s0 * 0.35 + s1 * 0.55 + s2 * 0.14 + s3 * 0.22;
+    var kp = msFract(t / MS_SPB) * MS_SPB;
+    var kph = 45.0 * kp + (65.0 / 28.0) * (1.0 - Math.exp(-28.0 * kp));
+    var kick = Math.sin(MS_TAU * kph) * Math.exp(-6.5 * kp) * 0.34;
+    sl += kick; sr += kick;
+    var n = msMod(samp, 7938000.0);
+    var hiss = (msHs(Math.floor(n / 4.0)) - 0.5) * 0.012;
+    sl += hiss; sr += hiss;
+    out[0] = Math.tanh(sl * 0.88);
+    out[1] = Math.tanh(sr * 0.88);
+  }
+
+  soundBtn.addEventListener("click", function () {
+    if (soundBusy) return;
+    if (audio) {
+      soundOn = !soundOn;
+      if (soundOn) { audio.ctx.resume(); } else { audio.ctx.suspend(); }
+      soundBtn.textContent = soundOn ? "Son : couper" : "Son : démarrer";
+      return;
+    }
+    var AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) { soundBtn.textContent = "Son indisponible"; return; }
+    soundBusy = true;
+    soundBtn.textContent = "Préparation du son…";
+    var ctx = new AC();
+    var gain = ctx.createGain();
+    gain.gain.value = 0.9;
+    gain.connect(ctx.destination);
+    var settled = false;
+    function ready(node) {
+      if (settled) return;
+      settled = true;
+      node.connect(gain);
+      audio = { ctx: ctx, node: node };
+      soundOn = true; soundBusy = false;
+      ctx.resume();
+      soundBtn.textContent = "Son : couper";
+    }
+    function fallbackNode() {
+      if (settled) return;
+      if (!ctx.createScriptProcessor) { unavailable(); return; }
+      var node = ctx.createScriptProcessor(8192, 0, 2);
+      var samp = 0, out = [0, 0];
+      node.onaudioprocess = function (ev) {
+        var L = ev.outputBuffer.getChannelData(0);
+        var R = ev.outputBuffer.getChannelData(1);
+        for (var i = 0; i < L.length; i++) {
+          msMainSound(samp, samp / ctx.sampleRate, out);
+          L[i] = out[0]; R[i] = out[1];
+          samp++;
+        }
+      };
+      ready(node);
+    }
+    function unavailable() {
+      if (settled) return;
+      settled = true;
+      soundBusy = false;
+      soundBtn.textContent = "Son indisponible";
+      ctx.close();
+    }
+    ctx.resume();
+    if (ctx.audioWorklet && window.AudioWorkletNode) {
+      var url = URL.createObjectURL(new Blob([WORKLET], { type: "application/javascript" }));
+      var timer = setTimeout(function () { URL.revokeObjectURL(url); fallbackNode(); }, 4000);
+      ctx.audioWorklet.addModule(url).then(function () {
+        clearTimeout(timer);
+        URL.revokeObjectURL(url);
+        ready(new AudioWorkletNode(ctx, "main-sound", { numberOfOutputs: 1, outputChannelCount: [2] }));
+      }).catch(function (e) { clearTimeout(timer); console.error(e); fallbackNode(); });
+    } else {
+      fallbackNode();
+    }
+  });
+  }
+})();
+</script>
+</body>
+</html>
