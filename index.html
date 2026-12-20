@@ -23,6 +23,20 @@
     cursor: pointer; backdrop-filter: blur(6px); -webkit-backdrop-filter: blur(6px);
   }
   .controls button:active { background: rgba(255,255,255,.25); }
+  #loader {
+    position: fixed; inset: 0; z-index: 5; display: grid; place-items: center;
+    background: #000; color: rgba(255,255,255,.75);
+    font: 400 14px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif;
+    transition: opacity .5s ease;
+  }
+  #loader.done { opacity: 0; pointer-events: none; }
+  #loader .box { display: grid; justify-items: center; gap: 14px; }
+  #loader .ring {
+    width: 34px; height: 34px; border-radius: 50%;
+    border: 2px solid rgba(255,255,255,.18); border-top-color: rgba(255,255,255,.85);
+    animation: loader-spin .9s linear infinite;
+  }
+  @keyframes loader-spin { to { transform: rotate(360deg); } }
   #msg {
     position: fixed; inset: 0; display: none; place-items: center; z-index: 3;
     color: #fff; background: #111; padding: 24px; text-align: center;
@@ -32,6 +46,9 @@
 </head>
 <body>
 <canvas id="gl" aria-label="Effet visuel multipasse en plein écran"></canvas>
+<div id="loader" role="status" aria-label="Chargement de l'effet">
+  <div class="box"><div class="ring"></div><div>Chargement…</div></div>
+</div>
 <div class="controls">
   <button id="soundBtn" type="button">Son : démarrer</button>
   <button id="pauseBtn" type="button">Pause</button>
@@ -963,7 +980,15 @@ vec2 mainSound(int samp, float time)
   "use strict";
   var canvas = document.getElementById("gl");
   var msg = document.getElementById("msg");
-  function fail(text) { msg.textContent = text; msg.style.display = "grid"; }
+  var loader = document.getElementById("loader");
+  var loaderHidden = false;
+  function hideLoader() {
+    if (loaderHidden || !loader) return;
+    loaderHidden = true;
+    loader.classList.add("done");
+    setTimeout(function () { if (loader.parentNode) loader.parentNode.removeChild(loader); }, 600);
+  }
+  function fail(text) { hideLoader(); msg.textContent = text; msg.style.display = "grid"; }
   var gl = canvas.getContext("webgl2", { antialias: false, depth: false, stencil: false, alpha: false });
   if (!gl) { fail("WebGL2 n'est pas disponible sur cet appareil, l'effet ne peut pas démarrer."); initSound(); return; }
   var dbgEarly = gl.getExtension("WEBGL_debug_renderer_info");
@@ -1130,6 +1155,7 @@ vec2 mainSound(int samp, float time)
   syncPauseLabel();
 
   var slowFrames = 0;
+  var stableFrames = 0;
   var start = performance.now(), last = start, pauseAccum = 0, pauseStart = paused ? start : 0, frame = 0, needDraw = true;
   function tick(now) {
     requestAnimationFrame(tick);
@@ -1166,9 +1192,14 @@ vec2 mainSound(int samp, float time)
     runPass(passes.c, bufC, [bufB, null, next, null], time, delta, frame);
     runPass(passes.img, null, [bufC, next, null, null], time, delta, frame);
     frame++;
+    if (!loaderHidden) {
+      if (rawDelta > 0 && rawDelta < 0.05) stableFrames++; else stableFrames = 0;
+      if (stableFrames >= 10 || frame >= 120 || paused) hideLoader();
+    }
   }
   resize();
   requestAnimationFrame(tick);
+  setTimeout(hideLoader, 8000);
 
   initSound();
 
